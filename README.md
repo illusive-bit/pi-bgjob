@@ -36,3 +36,7 @@ The status bar shows how many jobs are running and done.
   in the normal output.
 - Finished jobs are dropped after 30 minutes.
 - Jobs do not survive `/reload` or a pi restart: running ones are killed.
+
+## License
+
+MIT
