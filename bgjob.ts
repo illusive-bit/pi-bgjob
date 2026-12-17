@@ -43,6 +43,8 @@ const MAX_TIMEOUT_S = 86400;
 const MAX_WAIT_S = 300;
 const EXPIRE_AFTER_MS = 30 * 60 * 1000; // finished jobs expire after 30 minutes
 const POLL_MS = 150; // granularity of the blocking wait in bg_check
+const KILL_ESCALATE_MS = 2000; // SIGTERM → SIGKILL delay for bg_kill and timeouts
+const SHUTDOWN_GRACE_MS = 1000; // SIGTERM → SIGKILL delay when pi exits
 
 const ELIDED_MARK = (n: number) => `… [${n} bytes elided] …`;
 
@@ -210,6 +212,7 @@ export default function bgjob(pi: ExtensionAPI) {
 			clearTimeout(job.timer);
 			job.timer = null;
 		}
+		if (shuttingDown) return; // the session is closing; nothing left to report to
 		pi.appendEntry("bgjob", {
 			event: "finish",
 			id: job.id,
@@ -239,8 +242,40 @@ export default function bgjob(pi: ExtensionAPI) {
 			}
 		};
 		send("SIGTERM");
-		const escalate = setTimeout(() => send("SIGKILL"), 2000);
+		const escalate = setTimeout(() => send("SIGKILL"), KILL_ESCALATE_MS);
 		escalate.unref();
+	}
+
+	/** True while any process in the job's group is still alive. */
+	function groupAlive(pid: number): boolean {
+		try {
+			process.kill(-pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Shutdown path: SIGTERM every unfinished group, give them a short grace
+	 * period, then SIGKILL survivors. Must be awaited: killChild's unref'd
+	 * escalation timer never fires once pi has exited.
+	 */
+	async function killAllAndWait(targets: Job[]): Promise<void> {
+		const pids = targets.map((j) => j.child?.pid).filter((p): p is number => p !== undefined && groupAlive(p));
+		const signalAll = (signal: NodeJS.Signals) => {
+			for (const pid of pids) {
+				try {
+					process.kill(-pid, signal);
+				} catch {
+					// Already gone.
+				}
+			}
+		};
+		signalAll("SIGTERM");
+		const deadline = Date.now() + SHUTDOWN_GRACE_MS;
+		while (pids.some(groupAlive) && Date.now() < deadline) await sleep(25);
+		signalAll("SIGKILL");
 	}
 
 	function stateText(job: Job, now = Date.now()): string {
@@ -518,15 +553,21 @@ export default function bgjob(pi: ExtensionAPI) {
 	});
 
 	// Idempotent: kills every live child once, then empties the map.
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		if (shuttingDown) return;
 		shuttingDown = true;
-		lastCtx = ctx;
+		// Running jobs, plus ones killed so recently that their SIGKILL is still pending.
+		const targets = [...jobs.values()].filter(
+			(j) =>
+				j.status === "running" ||
+				((j.status === "killed" || j.status === "timeout") && Date.now() - (j.finishedAt ?? 0) <= KILL_ESCALATE_MS),
+		);
 		for (const job of jobs.values()) {
 			if (job.timer) clearTimeout(job.timer);
-			killChild(job);
 		}
 		jobs.clear();
+		lastCtx = null;
 		ctx.ui.setStatus("bgjob", undefined);
+		await killAllAndWait(targets);
 	});
 }
